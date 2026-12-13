@@ -25,7 +25,7 @@ import "@xterm/xterm/css/xterm.css";
 import { Button } from "@nous-research/ui/ui/components/button";
 import { Typography } from "@nous-research/ui/ui/components/typography/index";
 import { cn } from "@/lib/utils";
-import { PanelRight, RotateCcw, X } from "lucide-react";
+import { Paperclip, PanelRight, RotateCcw, Send, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate, useSearchParams } from "react-router";
@@ -149,6 +149,10 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   // Settings etc. and fights iOS's own focus-scroll behavior there.
   const keyboardInsetSyncRef = useRef<(() => void) | null>(null);
   const keyboardInsetResetRef = useRef<(() => void) | null>(null);
+  // Mobile composer (textarea + photo attach), exposed from the main PTY
+  // effect so the composer UI in render scope can drive the PTY.
+  const ptySendRef = useRef<((data: string) => void) | null>(null);
+  const ptyUploadImagesRef = useRef<((files: File[]) => void) | null>(null);
   // Sticky activation latch: the PTY-connect effect below must not open
   // `/api/pty` until the chat tab has actually been active at least once.
   // The dashboard mounts ChatPage persistently (hidden) on every route, so
@@ -315,6 +319,60 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       ? window.matchMedia("(max-width: 1023px)").matches
       : false,
   );
+
+  // ── Mobile composer ────────────────────────────────────────────────────
+  // The embedded TUI is an xterm mirror; on touch screens the virtual
+  // keyboard rarely focuses it. This bar is a real <textarea> that mirrors
+  // edits into the PTY (appends, DEL for backspaces, Ctrl-U + retype for
+  // anything else), so mobile users get a normal input field, native paste
+  // and a photo-attach button driving the existing /image upload flow.
+  const [mobileDraft, setMobileDraft] = useState("");
+  const mobileDraftRef = useRef("");
+  const mobileFileRef = useRef<HTMLInputElement | null>(null);
+  const sendMobileDraftEdit = (prev: string, next: string) => {
+    const send = ptySendRef.current;
+    if (!send) return;
+    if (next.length >= prev.length && next.startsWith(prev)) {
+      send(next.slice(prev.length));
+    } else if (prev.startsWith(next)) {
+      send("\u007f".repeat(prev.length - next.length));
+    } else {
+      send("\u0015"); // Ctrl-U: clear the prompt line, then retype
+      send(next);
+    }
+  };
+  const handleMobileDraftChange = (e: {
+    currentTarget: HTMLTextAreaElement;
+  }) => {
+    const next = e.currentTarget.value.replace(/\n/g, "");
+    const prev = mobileDraftRef.current;
+    mobileDraftRef.current = next;
+    setMobileDraft(next);
+    if (next !== prev) sendMobileDraftEdit(prev, next);
+  };
+  const submitMobileDraft = () => {
+    const send = ptySendRef.current;
+    if (!send) return;
+    send("\r");
+    setMobileDraft("");
+    mobileDraftRef.current = "";
+  };
+  const handleMobileDraftKeyDown = (e: {
+    key: string;
+    preventDefault: () => void;
+  }) => {
+    if (e.key === "enter") {
+      e.preventDefault();
+      submitMobileDraft();
+    }
+  };
+  const handleMobileFilePicked = (e: {
+    currentTarget: HTMLInputElement;
+  }) => {
+    const files = Array.from(e.currentTarget.files ?? []);
+    e.currentTarget.value = "";
+    if (files.length) ptyUploadImagesRef.current?.(files);
+  };
 
   const { theme } = useTheme();
   const terminalBg = theme.terminalBackground ?? DEFAULT_TERMINAL_BACKGROUND;
@@ -648,6 +706,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         await driveImageAttach(paths);
       })().catch(reportImageUploadError);
     };
+    ptyUploadImagesRef.current = uploadAndAttachImages;
     const handleBrowserDropCleanup = attachChatImageDropListeners(
       host,
       uploadAndAttachImages,
@@ -1498,6 +1557,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         }
         ws.send(normalized.data);
       };
+      ptySendRef.current = forwardPtyData;
       // The deferred composition fallback is already committed text, so it
       // must not consume the mobile replacement window intended for xterm's
       // normal onData path.
@@ -1533,6 +1593,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     return () => {
       unmounting = true;
       imageUploadDisposed = true;
+      ptySendRef.current = null;
+      ptyUploadImagesRef.current = null;
       syncMetricsRef.current = null;
       clearEraseSuppressionTimer();
       clearResumeLoadingTimers();
@@ -2044,6 +2106,63 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
           </div>
         )}
       </div>
+
+      {narrow && (
+        <div
+          className={cn(
+            "flex shrink-0 items-end gap-1.5 rounded-lg border border-current/20 p-2",
+            "bg-background-base/95",
+          )}
+          style={{
+            paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))",
+          }}
+        >
+          <textarea
+            value={mobileDraft}
+            onChange={handleMobileDraftChange}
+            onKeyDown={handleMobileDraftKeyDown}
+            rows={1}
+            placeholder="Message…"
+            aria-label="Chat message"
+            enterKeyHint="send"
+            className={cn(
+              "max-h-32 min-h-[2.5rem] w-full min-w-0 resize-y rounded-md border border-current/20",
+              "bg-black/30 px-3 py-2 text-sm text-white placeholder:text-white/40",
+              "focus:outline-none focus:ring-1 focus:ring-white/30",
+            )}
+          />
+          <input
+            ref={mobileFileRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            aria-hidden="true"
+            tabIndex={-1}
+            onChange={handleMobileFilePicked}
+          />
+          <Button
+            ghost
+            size="icon"
+            aria-label="Attach photo"
+            title="Attach photo"
+            onClick={() => mobileFileRef.current?.click()}
+            className="shrink-0 text-text-secondary hover:text-midground"
+          >
+            <Paperclip className="h-5 w-5" />
+          </Button>
+          <Button
+            size="icon"
+            aria-label="Send message"
+            title="Send message"
+            onClick={submitMobileDraft}
+            disabled={!mobileDraft}
+            className="shrink-0"
+          >
+            <Send className="h-5 w-5" />
+          </Button>
+        </div>
+      )}
       <PluginSlot name="chat:bottom" />
     </div>
   );
